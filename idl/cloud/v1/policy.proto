@@ -1,0 +1,216 @@
+syntax = "proto3";
+
+// Package sqlfilter.cloud.v1 is the control-plane <-> data-plane contract for
+// pushing SQL-enforcement policy to running filter instances.
+//
+// The data plane is the Envoy proxy-wasm SQL filter (this repo). A control plane
+// owns the source of truth for rules and PUSHES a new policy snapshot to each
+// instance whenever the rules change — no polling required.
+//
+// Transport note: a proxy-wasm/WASM module cannot itself hold a long-lived
+// bidirectional gRPC stream. The intended consumer of WatchPolicy is therefore a
+// co-located agent/sidecar (or Envoy's own xDS machinery) that subscribes on the
+// instance's behalf and then hands the applied policy to the filter (e.g. via a
+// shared config, plugin-config reload, or a local socket the filter reads with
+// DispatchHttpCall). The service is deliberately transport-agnostic; ACK/NACK is
+// a separate unary RPC so the client need not keep a bidi stream open.
+//
+// The Policy message mirrors the filter's runtime configuration
+// (pkg/rules/config.go). Enum string comments give the exact JSON values that
+// config accepts, so mapping generated Go <-> rules.Config is unambiguous.
+package sqlfilter.cloud.v1;
+
+import "google/protobuf/timestamp.proto";
+
+// go_package is set by buf managed mode (buf.gen.yaml go_package_prefix) →
+// github.com/yindia/envoy-sql-filter/pkg/gen/cloud/v1.
+
+// RuleService distributes enforcement policy to data-plane instances.
+service RuleService {
+  // WatchPolicy is the push channel. The client opens the stream once with its
+  // Node identity; the server immediately sends the current PolicyResponse, then
+  // sends a new one every time the matching policy changes. The stream stays
+  // open for the life of the instance. If known_version already matches the
+  // current policy the server MAY withhold the initial snapshot until the next
+  // change.
+  rpc WatchPolicy(WatchPolicyRequest) returns (stream PolicyResponse);
+
+  // FetchPolicy returns the current policy once — for bootstrap before the watch
+  // is established, or as a polling fallback where streaming is unavailable.
+  rpc FetchPolicy(FetchPolicyRequest) returns (PolicyResponse);
+
+  // AckPolicy reports the outcome of applying a pushed version so the control
+  // plane can track rollout and roll back a bad push. accepted=false is a NACK
+  // and carries the reason (e.g. a validation failure); the control plane keeps
+  // the previous good version for that instance. Decoupled from WatchPolicy so a
+  // client does not need a bidirectional stream to ACK.
+  rpc AckPolicy(AckPolicyRequest) returns (AckPolicyResponse);
+}
+
+// ---- Requests ----
+
+// Node identifies a data-plane instance so the control plane can select the
+// right policy (by protocol, cluster, and free-form label selectors).
+message Node {
+  // Stable unique id for this instance (e.g. pod/host + listener).
+  string id = 1;
+  // Logical grouping / environment (e.g. "prod-us-east", "staging").
+  string cluster = 2;
+  // Which listener this instance serves; the control plane returns rules scoped
+  // to this wire protocol.
+  Protocol protocol = 3;
+  // Arbitrary selectors the control plane can match on (region, tier, tenant,
+  // listener address, etc.).
+  map<string, string> labels = 4;
+  // Filter build/version, for compatibility gating of newer policy fields.
+  string filter_version = 5;
+}
+
+message WatchPolicyRequest {
+  Node node = 1;
+  // Version the client already has applied; lets the server skip a redundant
+  // initial push. Empty on first connect.
+  string known_version = 2;
+}
+
+message FetchPolicyRequest {
+  Node node = 1;
+}
+
+message AckPolicyRequest {
+  Node node = 1;
+  // The PolicyResponse.version being acknowledged.
+  string version = 2;
+  // true = applied successfully (ACK); false = rejected (NACK).
+  bool accepted = 3;
+  // Human-readable reason when accepted=false (validation error, parse error…).
+  string error = 4;
+}
+
+message AckPolicyResponse {}
+
+// ---- Policy snapshot ----
+
+// PolicyResponse is a full, versioned policy snapshot (state-of-the-world). The
+// filter applies it atomically, replacing its previous policy.
+message PolicyResponse {
+  // Opaque, monotonic version for this snapshot (echoed in AckRequest). Two
+  // snapshots with the same version are identical.
+  string version = 1;
+  // The enforcement policy to apply.
+  Policy policy = 2;
+  // When the control plane produced this snapshot.
+  google.protobuf.Timestamp created = 3;
+  // Lowercase hex SHA-256 of the canonical-serialized Policy, for integrity
+  // checks and cheap client-side de-duplication.
+  string sha256 = 4;
+}
+
+// Policy mirrors pkg/rules/config.go (the JSON config the filter parses at
+// OnPluginStart). A control plane owns rules + enforcement behavior; eventing is
+// optional and may instead be managed locally per deployment.
+message Policy {
+  // Ordered rules; first match wins.
+  repeated Rule rules = 1;
+  // Verdict when no rule matches. JSON: "allow" | "deny".
+  Action default_action = 2;
+  // Behavior when a statement cannot be parsed/inspected. JSON: "open" | "closed".
+  FailMode fail_mode = 3;
+  // How a denial is delivered. JSON: "close" | "rewrite".
+  DenyMode deny_mode = 4;
+  // Wire protocol this policy targets. JSON: "mysql" | "postgres". Usually equal
+  // to the requesting Node.protocol.
+  Protocol protocol = 5;
+  // Byte cap for the truncated query recorded in audit events (0 => filter
+  // default, 512).
+  uint32 max_query_len = 6;
+  // Replace string/number literals with '?' in recorded query text (PII hygiene).
+  bool strip_literals = 7;
+  // Minimum data-path log severity. JSON: "trace"…"critical".
+  LogLevel log_level = 8;
+  // Force GC in the async flush (default true). Explicit presence so the control
+  // plane can leave it unset and inherit the filter default.
+  optional bool gc_on_flush = 9;
+  // Optional eventing sink. If unset, the filter keeps its locally-configured
+  // eventing (recommended for infra/credential-scoped settings).
+  Eventing eventing = 10;
+}
+
+// Rule is one named enforcement rule (pkg/rules.Rule).
+message Rule {
+  // Unique within a policy; also used as the label in denial metrics/events.
+  string name = 1;
+  Match match = 2;
+  // Verdict when this rule matches. JSON: "allow" | "deny".
+  Action action = 3;
+}
+
+// Match is the condition of a rule (pkg/rules.Match). A nil/empty field is a
+// wildcard; all present fields must match (logical AND).
+message Match {
+  // Matches the statement's verb (e.g. "DROP") OR its category (e.g. "DDL"),
+  // case-insensitively.
+  repeated string operation = 1;
+  // Matches if any referenced table (qualified or unqualified) equals a listed
+  // value, case-insensitively.
+  repeated string tables = 2;
+  // When set, must equal the query's top-level WHERE presence (gates unbounded
+  // UPDATE/DELETE). Explicit presence to distinguish "unset" from "false".
+  optional bool has_where = 3;
+  // Matches if the connection's authenticated user (MySQL handshake / Postgres
+  // startup) equals a listed value, case-insensitively.
+  repeated string db_user = 4;
+  // Matches if the query's current database/schema (MySQL initial db or last
+  // COM_INIT_DB/USE; Postgres startup db) equals a listed value,
+  // case-insensitively.
+  repeated string database = 5;
+}
+
+// Eventing mirrors pkg/rules.KinesisConfig (the async audit sink).
+message Eventing {
+  bool disabled = 1;
+  string cluster = 2;
+  string stream_name = 3;
+  string region = 4;
+  string host = 5;
+  uint32 timeout_ms = 6;
+  uint32 flush_interval_ms = 7;
+  uint32 max_records_per_batch = 8;
+  uint32 max_buffered_events = 9;
+}
+
+// ---- Enums (0 = unspecified; the filter treats unspecified as its default) ----
+
+enum Action {
+  ACTION_UNSPECIFIED = 0;
+  ACTION_ALLOW = 1; // "allow"
+  ACTION_DENY = 2;  // "deny"
+}
+
+enum FailMode {
+  FAIL_MODE_UNSPECIFIED = 0;
+  FAIL_MODE_OPEN = 1;   // "open"   — allow uninspectable input
+  FAIL_MODE_CLOSED = 2; // "closed" — deny uninspectable input
+}
+
+enum DenyMode {
+  DENY_MODE_UNSPECIFIED = 0;
+  DENY_MODE_CLOSE = 1;   // "close"   — drop the query and sever the connection
+  DENY_MODE_REWRITE = 2; // "rewrite" — substitute a rule-named failing read
+}
+
+enum Protocol {
+  PROTOCOL_UNSPECIFIED = 0;
+  PROTOCOL_MYSQL = 1;    // "mysql"
+  PROTOCOL_POSTGRES = 2; // "postgres"
+}
+
+enum LogLevel {
+  LOG_LEVEL_UNSPECIFIED = 0;
+  LOG_LEVEL_TRACE = 1;    // "trace"
+  LOG_LEVEL_DEBUG = 2;    // "debug"
+  LOG_LEVEL_INFO = 3;     // "info"
+  LOG_LEVEL_WARN = 4;     // "warn"
+  LOG_LEVEL_ERROR = 5;    // "error"
+  LOG_LEVEL_CRITICAL = 6; // "critical"
+}

@@ -1,0 +1,33 @@
+# Docker build context = repo root (see deploy/docker-compose.yaml `context: ..`).
+# The control-plane image (deploy/controlplane.Dockerfile) builds from Go source
+# only, so keep the context lean: everything below is either a build artifact,
+# runtime-only asset, or unrelated to `go build ./cmd/controlplane`.
+
+# Version control
+.git
+.gitignore
+
+# Build artifacts
+bin/
+*.wasm
+*.o
+*.so
+*.a
+
+# Tests & fuzz corpus (separate module; not a build input for cmd/controlplane)
+test/
+
+# Deploy-time assets — mounted at runtime, never build inputs
+deploy/envoy/
+deploy/grafana/
+deploy/prometheus/
+deploy/localstack/
+
+# Docs & project meta
+*.md
+
+# Editor / OS cruft
+.vscode/
+.idea/
+*.swp
+.DS_Store

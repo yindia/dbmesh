@@ -1,0 +1,94 @@
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+scrape_configs:
+  # Envoy exposes all stats (including the filter's sqlfilter_* custom metrics)
+  # in Prometheus format on the admin port.
+  - job_name: envoy
+    metrics_path: /stats/prometheus
+    static_configs:
+      - targets: ['envoy:9901']
+
+    # The filter encodes dimensions in the metric NAME (proxy-wasm counters are
+    # name-only). Relabel them into real labels so rate()/aggregation work
+    # (rate() strips __name__, which otherwise collapses per-dimension series
+    # into one empty labelset -> "vector cannot contain metrics with the same
+    # labelset"). Order matters: extract labels from the original __name__ first,
+    # then rewrite __name__ last.
+    metric_relabel_configs:
+      # sqlfilter_queries_total_<protocol>_<operation>_<verdict>
+      - source_labels: [__name__]
+        regex: 'sqlfilter_queries_total_(mysql|postgres)_[A-Za-z]+_(?:allow|deny)'
+        target_label: protocol
+        replacement: '$1'
+      - source_labels: [__name__]
+        regex: 'sqlfilter_queries_total_(?:mysql|postgres)_([A-Za-z]+)_(?:allow|deny)'
+        target_label: operation
+        replacement: '$1'
+      - source_labels: [__name__]
+        regex: 'sqlfilter_queries_total_(?:mysql|postgres)_[A-Za-z]+_(allow|deny)'
+        target_label: verdict
+        replacement: '$1'
+      - source_labels: [__name__]
+        regex: '(sqlfilter_queries_total)_(?:mysql|postgres)_[A-Za-z]+_(?:allow|deny)'
+        target_label: __name__
+        replacement: '$1'
+      # sqlfilter_parse_errors_total_<protocol>
+      - source_labels: [__name__]
+        regex: 'sqlfilter_parse_errors_total_(mysql|postgres)'
+        target_label: protocol
+        replacement: '$1'
+      - source_labels: [__name__]
+        regex: '(sqlfilter_parse_errors_total)_(?:mysql|postgres)'
+        target_label: __name__
+        replacement: '$1'
+      # sqlfilter_events_published_total_<result>
+      - source_labels: [__name__]
+        regex: 'sqlfilter_events_published_total_(.+)'
+        target_label: result
+        replacement: '$1'
+      - source_labels: [__name__]
+        regex: '(sqlfilter_events_published_total)_.+'
+        target_label: __name__
+        replacement: '$1'
+      # sqlfilter_panics_total_<hook>
+      - source_labels: [__name__]
+        regex: 'sqlfilter_panics_total_(.+)'
+        target_label: hook
+        replacement: '$1'
+      - source_labels: [__name__]
+        regex: '(sqlfilter_panics_total)_.+'
+        target_label: __name__
+        replacement: '$1'
+      # sqlfilter_denials_total_<protocol>_<rule>  (rule may contain underscores)
+      - source_labels: [__name__]
+        regex: 'sqlfilter_denials_total_(mysql|postgres)_.+'
+        target_label: protocol
+        replacement: '$1'
+      - source_labels: [__name__]
+        regex: 'sqlfilter_denials_total_(?:mysql|postgres)_(.+)'
+        target_label: rule
+        replacement: '$1'
+      - source_labels: [__name__]
+        regex: '(sqlfilter_denials_total)_(?:mysql|postgres)_.+'
+        target_label: __name__
+        replacement: '$1'
+      # sqlfilter_connections_total_<protocol>
+      - source_labels: [__name__]
+        regex: 'sqlfilter_connections_total_(mysql|postgres)'
+        target_label: protocol
+        replacement: '$1'
+      - source_labels: [__name__]
+        regex: '(sqlfilter_connections_total)_(?:mysql|postgres)'
+        target_label: __name__
+        replacement: '$1'
+      # sqlfilter_deny_delivery_total_<mode>
+      - source_labels: [__name__]
+        regex: 'sqlfilter_deny_delivery_total_(.+)'
+        target_label: mode
+        replacement: '$1'
+      - source_labels: [__name__]
+        regex: '(sqlfilter_deny_delivery_total)_.+'
+        target_label: __name__
+        replacement: '$1'

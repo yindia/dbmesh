@@ -1,0 +1,162 @@
+# Envoy configuration for the SQL enforcement WASM filter.
+#
+# Two TCP listeners front MySQL (3306) and PostgreSQL (5432). Each filter chain
+# runs the proxy-wasm network filter (protocol-specific config) ahead of a
+# tcp_proxy to the real database. A dedicated `kinesis` cluster receives audit
+# events via the filter's DispatchHttpCall. Requires Envoy >= 1.30.
+#
+# Rules source: the filter works from EITHER rules passed here in the config
+# (`rules`) OR a control plane (`control_plane`), or BOTH. Below is the hybrid
+# setup: the static `rules` are enforced immediately at startup and remain the
+# fallback if the control plane is unreachable, while the control plane overrides
+# them once it delivers a policy. Drop `control_plane` to run fully standalone;
+# drop `rules` to be control-plane-only.
+admin:
+  address:
+    socket_address: { address: 0.0.0.0, port_value: 9901 }
+
+static_resources:
+  listeners:
+    - name: mysql_listener
+      address:
+        socket_address: { address: 0.0.0.0, port_value: 3306 }
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.wasm
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.wasm.v3.Wasm
+                config:
+                  name: sqlfilter_mysql
+                  vm_config:
+                    runtime: envoy.wasm.runtime.v8
+                    code:
+                      local: { filename: /etc/envoy/sqlfilter.wasm }
+                  configuration:
+                    "@type": type.googleapis.com/google.protobuf.StringValue
+                    value: |
+                      {
+                        "protocol": "mysql",
+                        "deny_mode": "close",
+                        "fail_mode": "open",
+                        "default_action": "allow",
+                        "strip_literals": true,
+                        "max_query_len": 512,
+                        "rules": [
+                          {"name": "deny_ddl", "action": "deny", "match": {"operation": ["DROP", "TRUNCATE", "ALTER"]}},
+                          {"name": "deny_unbounded_delete", "action": "deny", "match": {"operation": ["DELETE"], "has_where": false}},
+                          {"name": "deny_table", "action": "deny", "match": {"tables": ["credit_cards"]}}
+                        ],
+                        "kinesis": {
+                          "cluster": "kinesis",
+                          "stream_name": "sql-audit",
+                          "region": "us-east-1",
+                          "host": "localstack:4566",
+                          "timeout_ms": 1000
+                        },
+                        "control_plane": {
+                          "enabled": true,
+                          "cluster": "controlplane",
+                          "authority": "controlplane",
+                          "poll_interval_ms": 5000,
+                          "node_id": "sqlfilter-mysql"
+                        }
+                      }
+            - name: envoy.filters.network.tcp_proxy
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
+                stat_prefix: mysql_tcp
+                cluster: mysql_upstream
+
+    - name: postgres_listener
+      address:
+        socket_address: { address: 0.0.0.0, port_value: 5432 }
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.wasm
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.wasm.v3.Wasm
+                config:
+                  name: sqlfilter_postgres
+                  vm_config:
+                    runtime: envoy.wasm.runtime.v8
+                    code:
+                      local: { filename: /etc/envoy/sqlfilter.wasm }
+                  configuration:
+                    "@type": type.googleapis.com/google.protobuf.StringValue
+                    value: |
+                      {
+                        "protocol": "postgres",
+                        "deny_mode": "close",
+                        "fail_mode": "open",
+                        "default_action": "allow",
+                        "strip_literals": true,
+                        "max_query_len": 512,
+                        "rules": [
+                          {"name": "deny_ddl", "action": "deny", "match": {"operation": ["DROP", "TRUNCATE", "ALTER"]}},
+                          {"name": "deny_unbounded_delete", "action": "deny", "match": {"operation": ["DELETE"], "has_where": false}},
+                          {"name": "deny_table", "action": "deny", "match": {"tables": ["credit_cards"]}}
+                        ],
+                        "kinesis": {
+                          "cluster": "kinesis",
+                          "stream_name": "sql-audit",
+                          "region": "us-east-1",
+                          "host": "localstack:4566",
+                          "timeout_ms": 1000
+                        },
+                        "control_plane": {
+                          "enabled": true,
+                          "cluster": "controlplane",
+                          "authority": "controlplane",
+                          "poll_interval_ms": 5000,
+                          "node_id": "sqlfilter-postgres"
+                        }
+                      }
+            - name: envoy.filters.network.tcp_proxy
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
+                stat_prefix: postgres_tcp
+                cluster: postgres_upstream
+
+  clusters:
+    - name: mysql_upstream
+      type: STRICT_DNS
+      connect_timeout: 5s
+      load_assignment:
+        cluster_name: mysql_upstream
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address: { address: mysql, port_value: 3306 }
+    - name: postgres_upstream
+      type: STRICT_DNS
+      connect_timeout: 5s
+      load_assignment:
+        cluster_name: postgres_upstream
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address: { address: postgres, port_value: 5432 }
+    - name: kinesis
+      type: STRICT_DNS
+      connect_timeout: 2s
+      load_assignment:
+        cluster_name: kinesis
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address: { address: localstack, port_value: 4566 }
+    # Control plane (RuleService): the filter polls FetchPolicy here for its rules
+    # via DispatchHttpCall (Connect protocol over HTTP/1.1).
+    - name: controlplane
+      type: STRICT_DNS
+      connect_timeout: 2s
+      load_assignment:
+        cluster_name: controlplane
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address: { address: controlplane, port_value: 8080 }

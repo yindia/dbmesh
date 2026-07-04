@@ -1,0 +1,3 @@
+go test fuzz v1
+[]byte("0\x0100\x0100\xfe0000000\xc8")
+uint32(134217728)

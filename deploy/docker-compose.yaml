@@ -1,0 +1,112 @@
+# Full demo stack: Envoy (with the SQL WASM filter), MySQL, PostgreSQL, and
+# LocalStack (Kinesis). Clients connect to the databases *through* Envoy on the
+# same ports (3306 / 5432); Envoy forwards to the real DB after enforcement.
+#
+# Run from the repo root via the Makefile (`make up`), which builds the wasm
+# module into ./envoy/sqlfilter.wasm before starting the stack.
+services:
+  envoy:
+    image: envoyproxy/envoy:v1.31-latest
+    container_name: sqlfilter-envoy
+    command: ["-c", "/etc/envoy/envoy.yaml", "--log-level", "info"]
+    volumes:
+      - ./envoy:/etc/envoy:ro
+    ports:
+      - "3306:3306"   # MySQL via Envoy
+      - "5432:5432"   # PostgreSQL via Envoy
+      - "9901:9901"   # Envoy admin / stats
+    depends_on:
+      mysql: { condition: service_healthy }
+      postgres: { condition: service_healthy }
+      localstack: { condition: service_started }
+      controlplane: { condition: service_started }
+
+  # Control plane: serves the RuleService (Connect + gRPC + gRPC-Web). The filter
+  # polls FetchPolicy here for its rules; envoy.yaml routes the `controlplane`
+  # cluster to this service.
+  controlplane:
+    build:
+      context: ..
+      dockerfile: deploy/controlplane.Dockerfile
+    container_name: sqlfilter-controlplane
+    # Serve the rules from deploy/rules.yaml (edit + restart to change policy).
+    command: ["-rules", "/etc/controlplane/rules.yaml"]
+    volumes:
+      - ./rules.yaml:/etc/controlplane/rules.yaml:ro
+    expose: ["8080"]
+    ports:
+      - "8080:8080"   # exposed so you can curl / grpcurl the RuleService from the host
+
+  mysql:
+    image: mysql:8
+    container_name: sqlfilter-mysql
+    # Raised from the default 151 so the load test (make load / make demo) can
+    # drive ~100 concurrent pooled connections through Envoy's 1:1 tcp_proxy.
+    command: ["--max-connections=500"]
+    environment:
+      MYSQL_ROOT_PASSWORD: rootpw
+      MYSQL_DATABASE: shop
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-prootpw"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+    # No direct host port: clients must go through Envoy.
+    expose: ["3306"]
+
+  postgres:
+    image: postgres:16
+    container_name: sqlfilter-postgres
+    # Raised from the default 100 to accommodate the concurrent load test.
+    command: ["postgres", "-c", "max_connections=300"]
+    environment:
+      POSTGRES_PASSWORD: app
+      POSTGRES_USER: app
+      POSTGRES_DB: shop
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d shop"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+    expose: ["5432"]
+
+  localstack:
+    image: localstack/localstack:3
+    container_name: sqlfilter-localstack
+    environment:
+      SERVICES: kinesis
+      DEBUG: "0"
+    volumes:
+      - ./localstack/init-kinesis.sh:/etc/localstack/init/ready.d/init-kinesis.sh:ro
+    expose: ["4566"]
+    ports:
+      - "4566:4566"   # exposed so `make demo` can read records from the host too
+
+  # Scrapes Envoy's Prometheus endpoint (/stats/prometheus), which includes the
+  # filter's sqlfilter_* custom metrics.
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    container_name: sqlfilter-prometheus
+    command: ["--config.file=/etc/prometheus/prometheus.yml"]
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"
+    depends_on: [envoy]
+
+  # Pre-provisioned with the Prometheus datasource and the "SQL Enforcement
+  # Filter" dashboard. Anonymous admin access for the demo (no login).
+  grafana:
+    image: grafana/grafana:11.3.0
+    container_name: sqlfilter-grafana
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_SECURITY_ADMIN_PASSWORD: admin
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "3000:3000"
+    depends_on: [prometheus]

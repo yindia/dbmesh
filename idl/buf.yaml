@@ -1,0 +1,15 @@
+version: v1
+lint:
+  use:
+    - STANDARD
+  except:
+    # File lives under cloud/v1 while the package is the namespaced
+    # sqlfilter.cloud.v1 (avoids collisions in the proto registry).
+    - PACKAGE_DIRECTORY_MATCH
+    # WatchPolicy and FetchPolicy intentionally share the PolicyResponse payload
+    # (state-of-the-world snapshot) — no duplicate response types.
+    - RPC_RESPONSE_STANDARD_NAME
+    - RPC_REQUEST_RESPONSE_UNIQUE
+breaking:
+  use:
+    - FILE

@@ -1,0 +1,77 @@
+# Control-plane rules served to the SQL filter (sqlfilter.cloud.v1.RuleService).
+# Loaded by cmd/controlplane via `-rules`.
+#
+# Two forms are supported:
+#   1. Flat  — the whole document is one policy applied to every protocol
+#              (top-level default_action / rules / ...).
+#   2. Per-database — `databases:` keyed by "mysql" / "postgres", each with its
+#              own policy, plus an optional `default:` fallback for protocols not
+#              listed. Use this to give MySQL and Postgres different rules.
+#
+# Posture fields (default_action / fail_mode / deny_mode / log_level) default the
+# same way the filter does (allow / open / close / info) if omitted. Each rule
+# ANDs its present match conditions; a list ORs.
+
+databases:
+  # ---- MySQL policy ----
+  mysql:
+    default_action: allow
+    fail_mode: open
+    deny_mode: close
+    strip_literals: true
+    max_query_len: 512
+    log_level: info
+    rules:
+      - name: deny_ddl
+        action: deny
+        match:
+          operation: [DROP, TRUNCATE, ALTER]
+      - name: deny_unbounded_delete
+        action: deny
+        match:
+          operation: [DELETE]
+          has_where: false
+      - name: deny_table
+        action: deny
+        match:
+          tables: [credit_cards]
+
+  # ---- PostgreSQL policy ----
+  # Same core rules as MySQL, plus a Postgres-only user-scoped rule to show the
+  # two databases can carry different policies.
+  postgres:
+    default_action: allow
+    fail_mode: open
+    deny_mode: close
+    strip_literals: true
+    max_query_len: 512
+    log_level: info
+    rules:
+      - name: deny_ddl
+        action: deny
+        match:
+          operation: [DROP, TRUNCATE, ALTER]
+      - name: deny_unbounded_delete
+        action: deny
+        match:
+          operation: [DELETE]
+          has_where: false
+      - name: deny_table
+        action: deny
+        match:
+          tables: [credit_cards]
+      # Postgres-only: block the reporting service account from writing.
+      - name: block_reporting_writes
+        action: deny
+        match:
+          db_user: [reporting]
+          operation: [INSERT, UPDATE, DELETE, DDL]
+
+# Optional fallback for any protocol not listed under databases: (uncomment).
+# default:
+#   default_action: deny
+#   fail_mode: closed
+#   rules:
+#     - name: allow_reads
+#       action: allow
+#       match: { operation: [SELECT] }
