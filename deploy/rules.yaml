@@ -35,6 +35,12 @@ databases:
         action: deny
         match:
           tables: [credit_cards]
+      # Non-ASCII table name (UTF-8) — exercises charset transcoding: a client on a
+      # non-UTF-8 charset (e.g. latin1) referencing this table must still match.
+      - name: deny_i18n
+        action: deny
+        match:
+          tables: ["café"]
 
   # ---- PostgreSQL policy ----
   # Same core rules as MySQL, plus a Postgres-only user-scoped rule to show the

@@ -141,8 +141,19 @@ func (p *pluginContext) OnPluginStart(int) types.OnPluginStartStatus {
 			proxywasm.LogWarnf("could not set timer: %v", err)
 		}
 	}
-	proxywasm.LogInfof("sqlfilter started: protocol=%s source=%s rules=%d default=%s fail_mode=%s deny_mode=%s eventing=%v",
-		cfg.Protocol, cfg.RulesSource(), len(cfg.Rules), cfg.DefaultAction, cfg.FailMode, cfg.DenyMode, !cfg.Kinesis.Disabled)
+	k := cfg.Kinesis
+	credsSet := k.AccessKey != "" && k.SecretKey != ""
+	proxywasm.LogInfof("sqlfilter started: protocol=%s source=%s rules=%d default=%s fail_mode=%s deny_mode=%s eventing=%v kinesis_host=%s access_key_set=%v",
+		cfg.Protocol, cfg.RulesSource(), len(cfg.Rules), cfg.DefaultAction, cfg.FailMode, cfg.DenyMode, !k.Disabled, k.Host, credsSet)
+	// Warn loudly when SigV4 would sign with the dummy LocalStack credentials or
+	// for the default LocalStack host — silent event loss / 403s in production.
+	if !k.Disabled {
+		if k.Host == "localstack:4566" {
+			proxywasm.LogWarnf("kinesis eventing targets the LocalStack default host (localstack:4566); set kinesis.host + real access_key/secret_key for a production sink")
+		} else if !credsSet {
+			proxywasm.LogWarnf("kinesis eventing targets %s but no access_key/secret_key set — SigV4 will sign with the dummy \"test\" credentials and real AWS will reject with 403", k.Host)
+		}
+	}
 	return types.OnPluginStartStatusOK
 }
 
@@ -420,6 +431,12 @@ type tcpContext struct {
 
 func (t *tcpContext) proto() string { return t.plugin.config.Protocol }
 
+// tlsOpaque reports whether the connection negotiated an encrypted transport the
+// filter cannot inspect (MySQL client TLS we couldn't strip, or Postgres TLS/GSSAPI).
+func (t *tcpContext) tlsOpaque() bool {
+	return (t.my != nil && t.my.TLSActive()) || (t.pg != nil && t.pg.TLSActive())
+}
+
 func (t *tcpContext) OnNewConnection() types.Action {
 	// connection_id property is preferred; fall back to the context id.
 	if b, err := proxywasm.GetProperty([]string{"connection_id"}); err == nil && len(b) > 0 {
@@ -493,7 +510,11 @@ func (t *tcpContext) OnUpstreamData(dataSize int, _ bool) (action types.Action) 
 			t.logWarnf("[%s] Postgres negotiated an encrypted transport; stream is opaque to the filter (terminate TLS at Envoy to inspect)", t.connID)
 			if t.plugin.config.FailClosedMode() {
 				t.plugin.metrics.denial(t.proto(), "uninspectable")
-				_ = proxywasm.CloseDownstream() // refuse an uninspectable connection
+				if err := proxywasm.CloseDownstream(); err != nil {
+					// Close failed — the downstream path also fails closed on
+					// t.pg.TLSActive() (see handleDownstream), so enforcement holds.
+					t.logErrorf("[%s] failed to close TLS-opaque connection: %v", t.connID, err)
+				}
 			}
 		}
 	}
@@ -527,6 +548,15 @@ func (t *tcpContext) handleDownstream(data []byte) types.Action {
 			return t.deliverDeny("parse_error", pipelined)
 		}
 		// fail-open: continue with whatever parsed cleanly.
+	}
+
+	// An encrypted (TLS/GSSAPI) connection is opaque — the parser yields no queries.
+	// Under fail_mode=closed, refuse it here too, so enforcement holds even if the
+	// upstream CloseDownstream failed (defense in depth for the "can't inspect it"
+	// case; fail_mode=open forwards it, per the plaintext-only limitation).
+	if t.plugin.config.FailClosedMode() && t.tlsOpaque() {
+		t.plugin.metrics.denial(t.proto(), "uninspectable")
+		return t.deliverDeny("uninspectable", pipelined)
 	}
 
 	deny := false

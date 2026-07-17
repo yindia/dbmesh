@@ -77,6 +77,10 @@ func (c *Conn) Database() string { return c.db }
 // Charset returns the connection's current client_encoding (canonical name).
 func (c *Conn) Charset() string { return c.charset }
 
+// TLSActive reports whether the connection negotiated an encrypted (TLS/GSSAPI)
+// transport, making the downstream stream opaque to the filter.
+func (c *Conn) TLSActive() bool { return c.tlsActive }
+
 // ProcessUpstream inspects the server's reply to a client SSLRequest/GSSENCRequest
 // (a single 'S'/'G'/'N' byte). Unlike MySQL — where the filter strips the SSL
 // capability from the greeting so the client never negotiates TLS — a Postgres

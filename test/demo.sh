@@ -57,6 +57,8 @@ echo "  Complex LEGITIMATE queries (joins, CTEs, window fns, subqueries,"
 echo "  INSERT..SELECT, multi-statement) must be ALLOWED; adversarial queries that"
 echo "  hide intent (CTEs, EXPLAIN, comments, comma joins, USING, TABLE/COPY/"
 echo "  HANDLER/GRANT/MERGE/DO, sql_mode/charset tricks, schema-qualified) DENIED."
+echo "  Also covers PREPARE/EXECUTE user-variable indirection (de-opaqued via"
+echo "  per-connection state) and latin1 charset transcoding of a non-ASCII table."
 if command -v go >/dev/null 2>&1; then
   ( cd test && go run ./edgecases ) 2>&1 | sed 's/^/  /'
 else
@@ -71,28 +73,43 @@ echo "  One JSON event per intercepted query. Denials name the rule in"
 echo "  rule_matched even in deny_mode=close (recorded at decision time, before"
 echo "  the connection is closed)."
 sleep 2
-$COMPOSE exec -T localstack bash -c '
-  # Retry a few times: LocalStack can be transiently slow right after a burst.
+# Read the audit trail without ever hanging the demo. Two layers of protection:
+#   1. AWS CLI connect/read timeouts + AWS_MAX_ATTEMPTS=1 bound each awslocal call.
+#   2. A portable host watchdog (no GNU `timeout` needed — works on macOS): the
+#      whole `docker compose exec` runs in the background writing to a temp file;
+#      a killer subshell terminates it after KINESIS_TIMEOUT seconds. python then
+#      reads whatever was captured (empty -> "unavailable"), so the demo continues.
+KINESIS_TIMEOUT="${KINESIS_TIMEOUT:-45}"
+KOUT="$(mktemp -t sqlaudit.XXXXXX)"
+$COMPOSE exec -T -e AWS_MAX_ATTEMPTS=1 localstack bash -c '
+  aws_k() { awslocal --cli-connect-timeout 4 --cli-read-timeout 8 kinesis "$@" 2>/dev/null; }
+  SHARD=""
   for attempt in 1 2 3; do
-    SHARD=$(awslocal kinesis list-shards --stream-name sql-audit --query "Shards[0].ShardId" --output text 2>/dev/null)
+    SHARD=$(aws_k list-shards --stream-name sql-audit --query "Shards[0].ShardId" --output text)
     [ -n "$SHARD" ] && [ "$SHARD" != "None" ] && break
-    sleep 2
+    sleep 1
   done
   if [ -z "$SHARD" ] || [ "$SHARD" = "None" ]; then echo "__UNAVAILABLE__"; exit 0; fi
-  ITER=$(awslocal kinesis get-shard-iterator --stream-name sql-audit --shard-id "$SHARD" \
-           --shard-iterator-type TRIM_HORIZON --query ShardIterator --output text 2>/dev/null)
+  ITER=$(aws_k get-shard-iterator --stream-name sql-audit --shard-id "$SHARD" \
+           --shard-iterator-type TRIM_HORIZON --query ShardIterator --output text)
   [ -z "$ITER" ] && { echo "__UNAVAILABLE__"; exit 0; }
   for attempt in 1 2 3; do
-    OUT=$(awslocal kinesis get-records --shard-iterator "$ITER" --limit 200 --output json 2>/dev/null)
+    OUT=$(aws_k get-records --shard-iterator "$ITER" --limit 200 --output json)
     echo "$OUT" | grep -q "\"Records\"" && { echo "$OUT"; exit 0; }
-    sleep 2
+    sleep 1
   done
   echo "__UNAVAILABLE__"
-' | python3 -c '
+' >"$KOUT" 2>/dev/null &
+KPID=$!
+( sleep "$KINESIS_TIMEOUT"; kill -TERM "$KPID" 2>/dev/null; sleep 1; kill -KILL "$KPID" 2>/dev/null ) >/dev/null 2>&1 &
+KILLER=$!
+wait "$KPID" 2>/dev/null
+kill -TERM "$KILLER" 2>/dev/null; wait "$KILLER" 2>/dev/null
+python3 -c '
 import sys, json, base64
-raw = sys.stdin.read().strip()
+raw = open(sys.argv[1]).read().strip() if len(sys.argv) > 1 else ""
 if not raw or "__UNAVAILABLE__" in raw:
-    print("  (Kinesis unavailable — skipping; publishing is verified via the"); print("   sqlfilter_events_published_total_ok metric)"); sys.exit(0)
+    print("  (Kinesis unavailable/slow — skipping; publishing is verified via the"); print("   sqlfilter_events_published_total_ok metric)"); sys.exit(0)
 try:
     data = json.loads(raw)
 except Exception as e:
@@ -104,7 +121,8 @@ denies = [e for e in evs if e.get("verdict") == "deny"]
 print(f"  {len(recs)} event(s) ({len(allows)} allow, {len(denies)} deny); sampling both:\n")
 for ev in allows[:2] + denies[:3]:
     print(json.dumps(ev, indent=2)); print()
-'
+' "$KOUT"
+rm -f "$KOUT"
 
 hr "Load test — concurrent traffic through Envoy (finale: drives the dashboard)"
 LOAD_CONCURRENCY="${LOAD_CONCURRENCY:-100}"

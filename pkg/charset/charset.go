@@ -179,10 +179,10 @@ func MySQLID(id byte) string {
 	case 29, 58, 59: // cp1257
 		return "cp1257"
 	}
-	// utf16 (102-127), ucs2 (128-159), utf32 (161-183) language-specific unicode
+	// utf16 (102-127), ucs2 (128-159), utf32 (160-191) language-specific unicode
 	// collations — all multibyte, no transcode table. (utf8/utf8mb4 collations live
 	// outside this range: 33/45/46/76/83/192-215/223-247/255.)
-	if (id >= 102 && id <= 159) || (id >= 161 && id <= 183) {
+	if id >= 102 && id <= 191 {
 		return Multibyte
 	}
 	if mysqlMultibyte[id] {

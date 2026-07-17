@@ -44,7 +44,8 @@ static_resources:
                         "rules": [
                           {"name": "deny_ddl", "action": "deny", "match": {"operation": ["DROP", "TRUNCATE", "ALTER"]}},
                           {"name": "deny_unbounded_delete", "action": "deny", "match": {"operation": ["DELETE"], "has_where": false}},
-                          {"name": "deny_table", "action": "deny", "match": {"tables": ["credit_cards"]}}
+                          {"name": "deny_table", "action": "deny", "match": {"tables": ["credit_cards"]}},
+                          {"name": "deny_i18n", "action": "deny", "match": {"tables": ["café"]}}
                         ],
                         "kinesis": {
                           "cluster": "kinesis",

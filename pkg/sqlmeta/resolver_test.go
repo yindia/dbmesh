@@ -1,6 +1,9 @@
 package sqlmeta
 
-import "testing"
+import (
+	"fmt"
+	"testing"
+)
 
 // TestResolverSetPrepareExecute closes the classic indirection bypass:
 // SET @x='DROP …'; PREPARE p FROM @x; EXECUTE p.
@@ -48,8 +51,37 @@ func TestResolverDeallocateForgets(t *testing.T) {
 	r.Analyze("PREPARE p FROM 'DROP TABLE t'", DialectMySQL, 512, false)
 	r.Analyze("DEALLOCATE PREPARE p", DialectMySQL, 512, false)
 	ex := r.Analyze("EXECUTE p", DialectMySQL, 512, false)
-	if len(ex) == 1 && ex[0].Operation == "DROP" {
-		t.Fatalf("EXECUTE after DEALLOCATE should no longer resolve to DROP: %+v", ex)
+	if len(ex) != 1 || ex[0].Operation != "EXECUTE" || !ex[0].Opaque {
+		t.Fatalf("EXECUTE after DEALLOCATE should be opaque EXECUTE (not resolved): %+v", ex)
+	}
+}
+
+// TestResolverExecuteUnknownIsOpaque: EXECUTE of a statement never prepared (that
+// the filter observed) must be opaque — otherwise op=EXECUTE opaque=false is a
+// silent bypass under fail_mode=open (PREPARE p FROM @unknown allowed, then EXECUTE p).
+func TestResolverExecuteUnknownIsOpaque(t *testing.T) {
+	r := NewResolver()
+	m := r.Analyze("EXECUTE never_prepared", DialectMySQL, 512, false)
+	if len(m) != 1 || m[0].Operation != "EXECUTE" || !m[0].Opaque {
+		t.Fatalf("EXECUTE of an unknown prepared stmt should be opaque EXECUTE, got %+v", m)
+	}
+}
+
+// TestResolverStateCapped: the per-connection maps must not grow without bound
+// (memory-DoS guard), while still tracking up to the cap.
+func TestResolverStateCapped(t *testing.T) {
+	r := NewResolver()
+	for i := 0; i < maxTrackedVars+500; i++ {
+		r.Analyze(fmt.Sprintf("SET @v%d = 'x'", i), DialectMySQL, 512, false)
+	}
+	if len(r.vars) > maxTrackedVars {
+		t.Errorf("vars grew past cap: %d > %d", len(r.vars), maxTrackedVars)
+	}
+	for i := 0; i < maxTrackedPrepared+500; i++ {
+		r.Analyze(fmt.Sprintf("PREPARE p%d FROM 'SELECT 1'", i), DialectMySQL, 512, false)
+	}
+	if len(r.prepared) > maxTrackedPrepared {
+		t.Errorf("prepared grew past cap: %d > %d", len(r.prepared), maxTrackedPrepared)
 	}
 }
 

@@ -67,13 +67,16 @@ func TestMySQLID(t *testing.T) {
 	if MySQLID(19) != Multibyte { // euckr — no table, fail-closed
 		t.Errorf("euckr should be the uninspectable multibyte marker")
 	}
-	// ucs2/utf16/utf32 language-specific collations (102-159, 161-183) are multibyte.
-	if MySQLID(120) != Multibyte || MySQLID(128) != Multibyte || MySQLID(170) != Multibyte {
-		t.Errorf("ucs2/utf16/utf32 language collations should be uninspectable multibyte")
+	// ucs2/utf16/utf32 language-specific collations (102-191) are all multibyte —
+	// including the utf32 tail 184-191 (regression: was cut off at 183).
+	for _, id := range []byte{102, 120, 128, 170, 184, 191} {
+		if MySQLID(id) != Multibyte {
+			t.Errorf("collation id %d should be uninspectable multibyte", id)
+		}
 	}
-	// utf8mb4 collations (224-247, 255) must NOT be caught by the multibyte range.
-	if MySQLID(224) != UTF8 || MySQLID(255) != UTF8 {
-		t.Errorf("utf8mb4 collations (224, 255) must remain utf8 passthrough")
+	// The boundaries must NOT be caught: 192 is utf8_unicode_ci, 224/255 utf8mb4.
+	if MySQLID(192) != UTF8 || MySQLID(224) != UTF8 || MySQLID(255) != UTF8 {
+		t.Errorf("utf8/utf8mb4 collations (192, 224, 255) must remain utf8 passthrough")
 	}
 	// Legacy single-byte charsets are transcodable.
 	if MySQLID(51) != "cp1251" || MySQLID(9) != "latin2" || MySQLID(7) != "koi8r" || MySQLID(25) != "greek" {

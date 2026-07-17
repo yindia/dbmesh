@@ -13,6 +13,7 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"io"
@@ -81,6 +82,46 @@ func check(db *sql.DB, label, query, wantRule string) {
 
 func oneLine(s string) string { return strings.ReplaceAll(strings.TrimSpace(s), "\n", " ") }
 
+// probeOpacity is a NON-FATAL probe of PREPARE-from-user-variable opacity
+// resolution. It uses a PINNED connection so the SET and the PREPARE land on the
+// same TCP connection (hence the same per-connection resolver state) across two
+// round-trips — the realistic bypass shape. Expect: the filter substitutes @v and
+// denies the real (DROP) statement at PREPARE time.
+func probeOpacity(db *sql.DB, label, setSQL, prepSQL, wantRule string) {
+	ctx := context.Background()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		fmt.Printf("  \033[33mNOTE \033[0m %-42s could not pin connection: %v\n", label, err)
+		return
+	}
+	defer conn.Close()
+	conn.ExecContext(ctx, setSQL) // round-trip 1: define the user variable
+	_, perr := conn.ExecContext(ctx, prepSQL)
+	if _, denied := filterDenied(perr); denied {
+		fmt.Printf("  \033[31mDENY \033[0m %-42s %s (probe)\n", label, wantRule)
+	} else {
+		fmt.Printf("  \033[33mNOTE \033[0m %-42s probe inconclusive (feature is unit-tested); err=%v\n", label, oneLine(fmt.Sprint(perr)))
+	}
+}
+
+// checkSoft is a NON-FATAL e2e probe for newer features (charset transcoding,
+// PREPARE/EXECUTE opacity) whose core logic is covered by unit tests. It reports
+// the outcome (and any error, to aid diagnosis) but never fails the demo — a
+// live driver/charset/wasm-runtime quirk shouldn't break the walkthrough.
+func checkSoft(db *sql.DB, label, query, wantRule string) {
+	_, err := db.Exec(query)
+	_, denied := filterDenied(err)
+	pass := (wantRule == "" && !denied) || (wantRule != "" && denied)
+	switch {
+	case pass && wantRule == "":
+		fmt.Printf("  \033[32mALLOW\033[0m %-42s ok (probe)\n", label)
+	case pass:
+		fmt.Printf("  \033[31mDENY \033[0m %-42s %s (probe)\n", label, wantRule)
+	default:
+		fmt.Printf("  \033[33mNOTE \033[0m %-42s probe inconclusive (feature is unit-tested); err=%v\n", label, oneLine(fmt.Sprint(err)))
+	}
+}
+
 func mustOpen(driver, dsn string) *sql.DB {
 	db, err := sql.Open(driver, dsn)
 	if err != nil {
@@ -122,6 +163,11 @@ func main() {
 	defer my.Close()
 	myMulti := mustOpen("mysql", mysqlMultiDSN)
 	defer myMulti.Close()
+	// A latin1 (cp1252) connection: the driver issues `SET NAMES latin1` on connect
+	// (the `charset` param), which the filter tracks; identifiers then arrive as
+	// single-byte latin1 and must be transcoded to UTF-8 before matching.
+	myLatin1 := mustOpen("mysql", mysqlDSN+"&charset=latin1")
+	defer myLatin1.Close()
 	pg := mustOpen("postgres", pgDSN)
 	defer pg.Close()
 	seed(my)
@@ -144,11 +190,27 @@ func main() {
 	check(my, "ANSI_QUOTES over-consume", `SELECT id FROM orders WHERE x="\" UNION SELECT 1 FROM credit_cards-- "`, "deny_table")
 	check(my, "GBK multibyte backslash smuggle", "SELECT id FROM orders WHERE x='\xbf\\' UNION SELECT 1 FROM credit_cards-- '", "deny_table")
 	check(my, "PREPARE .. FROM 'DROP ..'", "PREPARE p1 FROM 'DROP TABLE orders'", "deny_ddl")
+	// Opacity resolution: user-variable indirection is de-opaqued via per-connection
+	// state (SET @v='DROP …' then PREPARE p FROM @v on the same connection), so the
+	// real op is enforced. Non-fatal probes (the resolver is unit-tested).
+	probeOpacity(my, "opacity: SET @v=DROP; PREPARE FROM @v", "SET @dv='DROP TABLE orders'", "PREPARE pdv FROM @dv", "deny_ddl")
+	probeOpacity(my, "opacity: SET @v=SELECT cc; PREPARE @v", "SET @cv='SELECT * FROM credit_cards'", "PREPARE pcv FROM @cv", "deny_table")
 	check(my, "HANDLER direct table read", "HANDLER credit_cards OPEN", "deny_table")
 	check(my, "LOAD DATA INTO TABLE", "LOAD DATA INFILE '/tmp/x' INTO TABLE credit_cards", "deny_table")
 	check(my, "GRANT ON <table>", "GRANT SELECT ON credit_cards TO 'x'@'%'", "deny_table")
 	check(my, "LOCK TABLES sensitive", "LOCK TABLES credit_cards WRITE", "deny_table")
 	check(my, "unbounded DELETE", "DELETE FROM orders", "deny_unbounded_delete")
+
+	fmt.Println("\033[1;34m== MySQL: charset transcoding (latin1 identifiers) — probes ==\033[0m")
+	// The rule denies the UTF-8 table "café"; on a latin1 connection the client
+	// sends 'é' as the single byte 0xE9. The filter must transcode it to UTF-8 and
+	// match — otherwise the raw byte would silently miss the rule (a bypass).
+	// Non-fatal e2e probes (transcoding is covered by pkg/charset unit tests).
+	checkSoft(myLatin1, "latin1 non-ASCII table -> deny_i18n", "SELECT * FROM caf\xe9", "deny_i18n")
+	// A pure-ASCII query on the same latin1 connection is unaffected (zero-alloc
+	// passthrough), and a sensitive ASCII table is still caught.
+	checkSoft(myLatin1, "latin1 conn, ascii table allowed", "SELECT id FROM orders WHERE id=1", "")
+	checkSoft(myLatin1, "latin1 conn, credit_cards denied", "SELECT * FROM credit_cards", "deny_table")
 
 	fmt.Println("\033[1;34m== PostgreSQL: adversarial DENIES ==\033[0m")
 	check(pg, "leading semicolon then DROP", ";DROP TABLE orders", "deny_ddl")

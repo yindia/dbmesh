@@ -53,6 +53,10 @@ type Conn struct {
 // User returns the authenticated username (empty until handshake parsed).
 func (c *Conn) User() string { return c.user }
 
+// TLSActive reports whether the client negotiated TLS (a short SSLRequest we
+// could not strip), making the command stream opaque to the filter.
+func (c *Conn) TLSActive() bool { return c.sslActive }
+
 // Charset returns the connection's current client charset (canonical name).
 func (c *Conn) Charset() string { return c.charset }
 

@@ -23,6 +23,15 @@ type Resolver struct {
 	prepared map[string]string // stmt name (lower) -> resolved SQL text
 }
 
+// Bounds on per-connection resolver state so a hostile client cannot grow the
+// maps without limit (memory-exhaustion DoS — the filter was stateless before).
+// Updating an existing key is always allowed; only NEW keys are capped, and a
+// prepared body larger than the lexer cap is never stored.
+const (
+	maxTrackedVars     = 256
+	maxTrackedPrepared = 256
+)
+
 // NewResolver returns an empty per-connection Resolver.
 func NewResolver() *Resolver {
 	return &Resolver{vars: map[string]string{}, prepared: map[string]string{}}
@@ -64,23 +73,34 @@ func (r *Resolver) Analyze(sql string, d Dialect, maxLen int, stripLiterals bool
 // keyword check — that only means "no resolution attempted" (falls through to the
 // stateless classifier, which is fail-closed), never a bypass.
 func (r *Resolver) oneStmt(stmt string, d Dialect, maxLen int, stripLiterals bool) []Metadata {
-	switch leadingKeyword(stmt) {
-	case "SET":
+	kw := leadingWord(stmt)
+	switch {
+	case eqFold(kw, "SET"):
 		for name, val := range setVarLiterals(stmt, d) {
-			r.vars[name] = val
+			if _, exists := r.vars[name]; exists || len(r.vars) < maxTrackedVars {
+				r.vars[name] = val
+			}
 		}
-	case "PREPARE":
+	case eqFold(kw, "PREPARE"):
 		if name, text, ok := r.resolvePrepare(stmt, d); ok {
-			r.prepared[name] = text
+			if len(text) <= maxLexBytes {
+				if _, exists := r.prepared[name]; exists || len(r.prepared) < maxTrackedPrepared {
+					r.prepared[name] = text
+				}
+			}
 			return Analyze(text, d, maxLen, stripLiterals) // the REAL statement
 		}
-	case "EXECUTE":
+	case eqFold(kw, "EXECUTE"):
 		if name := executeName(stmt, d); name != "" {
 			if text, ok := r.prepared[name]; ok {
 				return Analyze(text, d, maxLen, stripLiterals)
 			}
+			// EXECUTE of a statement we never observed being prepared: its body is
+			// not inspectable, so mark it opaque (fail-closed under fail_mode=closed)
+			// rather than classifying it as a benign op=EXECUTE.
+			return []Metadata{{Operation: "EXECUTE", Category: CatOther, Opaque: true}}
 		}
-	case "DEALLOCATE", "DROP": // DEALLOCATE PREPARE p / DROP PREPARE p
+	case eqFold(kw, "DEALLOCATE"), eqFold(kw, "DROP"): // DEALLOCATE/DROP PREPARE p
 		if name := deallocName(stmt, d); name != "" {
 			delete(r.prepared, name)
 		}
@@ -88,9 +108,10 @@ func (r *Resolver) oneStmt(stmt string, d Dialect, maxLen int, stripLiterals boo
 	return Analyze(stmt, d, maxLen, stripLiterals)
 }
 
-// leadingKeyword returns the upper-cased leading ASCII word of sql (skipping
-// leading whitespace only — a leading comment yields no match, which is safe).
-func leadingKeyword(sql string) string {
+// leadingWord returns the leading ASCII word of sql (skipping leading whitespace
+// only — a leading comment yields ""), WITHOUT case normalization: callers match
+// with eqFold to avoid a per-query allocation on the data path.
+func leadingWord(sql string) string {
 	i := 0
 	for i < len(sql) && isSpace(sql[i]) {
 		i++
@@ -103,7 +124,7 @@ func leadingKeyword(sql string) string {
 		}
 		i++
 	}
-	return strings.ToUpper(sql[start:i])
+	return sql[start:i]
 }
 
 // statementSources splits sql into per-statement source substrings.
